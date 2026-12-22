@@ -72,47 +72,59 @@ except ValueError:
     check(True, "a window too small to read in parts is refused")
 
 # ── 2. joined parts are the result, every part fits, notes are true (random results) ──
+def random_results(seed, with_first):
+    """with_first: part 1 gets a size of its own (bigger or smaller than the parts after it)."""
+    rnd = random.Random(seed)
+    worst_over, cases, parts_total = 0, 0, 0
+    all_joined = all_fit = all_named = all_heads = True
+    for case in range(160):
+        n_items = rnd.choice([1, 2, 3, 5, 8, 13, 30])
+        sizes = [rnd.choice([0, 1, 50, 400, 3000, 12000, 45000, 120000, 195000]) for _ in range(n_items)]
+        items = [rand_text(rnd, s) for s in sizes]
+        window = rnd.choice([MIN_WINDOW, 3000, 9000, 45000, 90000, 120000])
+        first_w = rnd.choice([MIN_WINDOW, 4000, 45000, 90000, 150000]) if with_first else None
+        sep = rnd.choice(["\n", "\n\n"])
+        p = MemoryPager()
+        p.set_window("r", window, how='recall_part with id "{id}" and part {n}', first=first_w)
+        first = p.page(items, reader="r", sep=sep)
+        whole = sep.join(items)
+        if first["id"] is None:
+            all_joined &= first["text"] == whole and len(whole) <= (first_w or window)
+            continue
+        cases += 1
+        texts = read_all(p, first)
+        parts_total += len(texts)
+        bodies, ok_fit, ok_named, ok_heads = [], True, True, True
+        rec = p._held["r"][first["id"]]
+        for k, t in enumerate(texts, 1):
+            head, body, tail = split_part(t)
+            bodies.append(body)
+            room = first_w if (k == 1 and first_w) else window
+            ok_fit &= len(t) <= room
+            worst_over = max(worst_over, len(t) - room)
+            a, b = rec["bounds"][k - 1]
+            ok_heads &= (f"part {k} of {len(texts)}" in head and f"characters {a + 1:,} to {b:,}" in head
+                         and (f'part {k + 1}' in tail if k < len(texts) else "the last" in tail))
+            if first_w and first_w != window:
+                ok_heads &= f"({first_w:,} for the first part, {window:,} for each part after it)" in head
+            want = {i + 1 for i, (s, ln) in enumerate(zip(rec["starts"], rec["lens"]))
+                    if (ln == 0 and a <= s < b) or (ln > 0 and s < b and s + ln > a)}
+            ok_named &= mentioned(head) == want
+        all_joined &= "".join(bodies) == whole
+        all_fit &= ok_fit
+        all_named &= ok_named
+        all_heads &= ok_heads
+    how = "with a first part of its own size" if with_first else "one size for every part"
+    check(cases > 100, f"{how}: {cases} random results needed parts ({parts_total} parts in all)")
+    check(all_joined, f"{how}: joined, the parts are each result character for character (emoji, CJK, CR LF, no line breaks)")
+    check(all_fit, f"{how}: every part, notes included, fits its reading (closest: {-worst_over} characters to spare)")
+    check(all_heads, f"{how}: each part's notes give its number, its exact character range and where the next part is")
+    check(all_named, f"{how}: each part's notes name exactly the memories it holds, whole or in pieces")
+
+
+random_results(20261222, with_first=False)
+random_results(20261223, with_first=True)
 rnd = random.Random(20261222)
-worst_over, cases, parts_total = 0, 0, 0
-all_joined = all_fit = all_named = all_heads = True
-for case in range(160):
-    n_items = rnd.choice([1, 2, 3, 5, 8, 13, 30])
-    sizes = [rnd.choice([0, 1, 50, 400, 3000, 12000, 45000, 120000, 195000]) for _ in range(n_items)]
-    items = [rand_text(rnd, s) for s in sizes]
-    window = rnd.choice([MIN_WINDOW, 3000, 9000, 45000, 90000, 120000])
-    sep = rnd.choice(["\n", "\n\n"])
-    p = MemoryPager()
-    p.set_window("r", window, how='recall_part with id "{id}" and part {n}')
-    first = p.page(items, reader="r", sep=sep)
-    whole = sep.join(items)
-    if first["id"] is None:
-        all_joined &= first["text"] == whole and len(whole) <= window
-        continue
-    cases += 1
-    texts = read_all(p, first)
-    parts_total += len(texts)
-    bodies, ok_fit, ok_named, ok_heads = [], True, True, True
-    rec = p._held["r"][first["id"]]
-    for k, t in enumerate(texts, 1):
-        head, body, tail = split_part(t)
-        bodies.append(body)
-        ok_fit &= len(t) <= window
-        worst_over = max(worst_over, len(t) - window)
-        a, b = rec["bounds"][k - 1]
-        ok_heads &= (f"part {k} of {len(texts)}" in head and f"characters {a + 1:,} to {b:,}" in head
-                     and (f'part {k + 1}' in tail if k < len(texts) else "the last" in tail))
-        want = {i + 1 for i, (s, ln) in enumerate(zip(rec["starts"], rec["lens"]))
-                if (ln == 0 and a <= s < b) or (ln > 0 and s < b and s + ln > a)}
-        ok_named &= mentioned(head) == want
-    all_joined &= "".join(bodies) == whole
-    all_fit &= ok_fit
-    all_named &= ok_named
-    all_heads &= ok_heads
-check(cases > 100, f"{cases} random results needed parts ({parts_total} parts in all)")
-check(all_joined, "joined, the parts are each result character for character (emoji, CJK, CR LF, no line breaks)")
-check(all_fit, f"every part, notes included, fits its window (closest: {-worst_over} characters to spare)")
-check(all_heads, "each part's notes give its number, its exact character range and where the next part is")
-check(all_named, "each part's notes name exactly the memories it holds, whole or in pieces")
 
 # ── 3. breaks fall between memories when every memory fits a part ─────────
 p = MemoryPager()
@@ -151,7 +163,31 @@ ids = [p2.page(["z" * 10000], reader="r")["id"] for _ in range(3)]
 check("no longer held" in p2.part(ids[0], 2) and "[" in p2.part(ids[2], 2), "past the newest kept, an old result says it is no longer held")
 check(p2.part(ids[1], 2) == p2.part(ids[1], 2), "a part can be read again, the same each time")
 
-# ── 6. through the API, on a throwaway store ───────────────────────────────
+# ── 6. part 1 by one way, the rest by another (Claude's block: 90,000 on the prompt, 45,000 per tool result) ──
+p = MemoryPager()
+p.set_window("block", 45000, how='recall_part with id "{id}" and part {n}', noun=("entry", "entries"), first=90000)
+fits_first = ["e" * 40000, "f" * 40000]
+r = p.page(fits_first, reader="block")
+check(r["id"] is None and r["text"] == "\n".join(fits_first),
+      "80,001 characters: more than a later part holds but within the first reading, so it comes whole")
+block = ([f"- [2026-12-22] recent {i}\n  You: " + "line of an answer\n" * 900 for i in range(6)]
+         + ["- [2026-03-07] User: [claude.ai chat]\n  You: " + "search result text\n" * 3600]
+         + [f"- [2026-11-{i:02d}] related {i}\n  You: " + "words\n" * 1500 for i in range(1, 12)])
+first = p.page(block, reader="block", kind="Memory block")
+texts = read_all(p, first)
+head1 = split_part(texts[0])[0]
+check(45000 < len(texts[0]) <= 90000, f"part 1 uses the first reading: {len(texts[0]):,} characters (at most 90,000)")
+check(all(len(t) <= 45000 for t in texts[1:]), f"parts 2–{len(texts)} each fit one tool result: "
+      + ", ".join(f"{len(t):,}" for t in texts[1:]))
+check("(90,000 for the first part, 45,000 for each part after it)" in head1, "the notes give both sizes")
+check("".join(split_part(t)[1] for t in texts) == "\n".join(block), "joined: the block exactly")
+print("    part 1 notes:", head1)
+p.set_window("same", 45000)
+r_same = p.page(block, reader="same")
+check("more than the 45,000 one reading holds" in r_same["text"].split("\n", 1)[0],
+      "a reader with one size keeps the notes as before")
+
+# ── 7. through the API, on a throwaway store ───────────────────────────────
 store = tempfile.mkdtemp(prefix="asmc-pager-test-")
 os.environ["ASMC_STORE_DIR"] = store
 try:
@@ -168,6 +204,14 @@ try:
           f"API: page and page_part read a {len(whole):,}-character result in {r2['parts']} parts of at most 4,000")
     check(not os.path.exists(os.path.join(store, "pages")) and r2["id"] not in str(os.listdir(store)),
           "API: nothing about paging is written into the store")
+    mem.set_window("prompt", 3000, first=6000)
+    r3 = mem.page(["p" * 5000], reader="prompt")
+    r4 = mem.page(["q" * 9000, "r" * 4000], reader="prompt")
+    got = [r4["text"]] + [mem.page_part(r4["id"], n) for n in range(2, r4["parts"] + 1)]
+    check(r3["id"] is None and len(got[0]) <= 6000 and all(len(t) <= 3000 for t in got[1:])
+          and "".join(split_part(t)[1] for t in got) == "q" * 9000 + "\n" + "r" * 4000,
+          f"API: set_window(first=) gives part 1 its own size ({len(got[0]):,}, then "
+          + ", ".join(f"{len(t):,}" for t in got[1:]) + ")")
 finally:
     shutil.rmtree(store, ignore_errors=True)
 

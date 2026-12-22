@@ -321,6 +321,12 @@ memory.page_part(r["id"], 2)    # part 2, and so on, when the reader asks
   the next part, in the reader's own words (`how`).
 - A result that fits, or a reader that stated no window, gets the result
   exactly as given: existing callers are unchanged.
+- When part 1 reaches the reader by another way than the parts after it, the
+  reader states the first part's size too. Claude Code's memory block rides on
+  the prompt (up to 100K) while each later part is a tool result (up to 50K),
+  so the plugin pages it with
+  `set_window("block", 45000, first=90000, ...)`: part 1 holds up to 90,000,
+  every later part up to 45,000, and a block that fits in 90,000 comes whole.
 - The whole result is held in the process, never in the store, for the
   reader's newest 100 results. An older one, or one from before a restart,
   says it is no longer held; the same search can be run again.
@@ -353,7 +359,7 @@ memory.page_part(r["id"], 2)    # part 2, and so on, when the reader asks
 - Human-readable spatial context for LLM prompts
 - Formatted for direct injection into AI cognition
 
-**`set_window(reader, max_chars, how=None, noun=None)`**, **`page(items, reader, max_chars=None, kind="Result", sep="\n")`**, **`page_part(result_id, n)`**
+**`set_window(reader, max_chars, how=None, noun=None, first=None)`**, **`page(items, reader, max_chars=None, kind="Result", sep="\n", first_chars=None)`**, **`page_part(result_id, n)`**
 - Reading a result in parts when it is bigger than the reader's window (see "Reading results in parts")
 
 **`get_statistics()`**

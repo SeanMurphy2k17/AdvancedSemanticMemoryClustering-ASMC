@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-22 paged reading: a first part of its own size
+
+- `set_window(..., first=)` and `page(..., first_chars=)`: part 1 can have a
+  size of its own when it reaches the reader by another way than the parts
+  after it. A result that fits the first reading comes whole. Without `first`,
+  paging is exactly as before (the random test gives the same parts).
+- Why: in the Claude Code plugin, part 1 of the memory block rides on the
+  prompt (100K limit), but parts 2 on are tool results (50K limit). With one
+  size of 90,000 for the block, parts 2 and 3 of a live block (75,009 and
+  62,396 characters) were reduced to a 2K preview; with one size of 45,000,
+  part 1 would have held only a third of the related memories it holds at
+  90,000.
+- `tests/test_pager.py`: the 160 random results run again with a first size
+  of 2K to 150K, plus the block case (90,000 then 45,000) and the API.
+
 ## 2026-12-22 paged reading
 
 - `V2/memoryPager.py` and three API methods, `set_window`, `page` and
