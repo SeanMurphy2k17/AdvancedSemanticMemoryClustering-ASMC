@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-22 paged reading
+
+- `V2/memoryPager.py` and three API methods, `set_window`, `page` and
+  `page_part`: a reader states its window in characters, and a result bigger
+  than that comes in parts read one at a time, as a book is. Joined, the parts
+  are the result exactly; parts break between memories first, then at line
+  breaks; notes on each part say what it holds and how to read the next. A
+  result that fits, or a reader with no window, is unchanged. Held in the
+  process, never in the store.
+- Why: two separate readers outgrew their windows on whole results. A mind's
+  two recalls (257K and 279K characters) jammed its 131K-token engine window
+  for 25 minutes (2026-12-15). Claude Code's hook limit (100K characters) cut
+  48% of the plugin's memory blocks to a 2K preview, about 70% in December.
+- `tests/test_pager.py`: 160 random results (memories of 0 to 195K characters,
+  emoji, CJK, CR LF, runs with no line break, windows of 2K to 120K), plus the
+  API on a throwaway store.
+
 ## 2026-11 memory-fixes branch
 
 Measured on two real stores with `tools/bench_self_query.py` (for each

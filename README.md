@@ -291,6 +291,39 @@ Tools:
   finds its own memories. Run it on a copy.
 - `python tests/test_window_checkpoint.py` checks the window and promotion
   invariants against a throwaway store.
+- `python tests/test_pager.py` checks paged reading (below): joined parts equal
+  the result, every part fits, and the notes are true.
+
+## Reading results in parts (2026-12-22)
+
+Memories are stored whole and shown whole, so one result can be bigger than
+its reader can take at once. It happened twice on separate systems: two
+recalls of 257K and 279K characters jammed a mind's 131K-token window, and a
+Claude Code memory block (median 172K characters) was reduced to a 2K preview
+by the harness's 100K-character limit.
+
+A reader states its window once, in characters (a token window converts at
+its own tokenizer's rate), and pages what it formats from a result:
+
+```python
+memory.set_window("recall-tool", 45000, how='recall_part with id "{id}" and part {n}')
+r = memory.page(lines, reader="recall-tool", kind="Recall result")   # lines: one string per memory
+r["text"]                       # the result as given if it fits; otherwise part 1 with its notes
+memory.page_part(r["id"], 2)    # part 2, and so on, when the reader asks
+```
+
+- Joined, the parts are the result character for character. Nothing is
+  shortened.
+- Parts break between memories where they can, then at a line break. A memory
+  bigger than a part runs on into the next one, and the notes say so.
+- Each part opens with what it is (its number, its character range, which
+  memories it holds whole or in pieces) and ends with how the reader asks for
+  the next part, in the reader's own words (`how`).
+- A result that fits, or a reader that stated no window, gets the result
+  exactly as given: existing callers are unchanged.
+- The whole result is held in the process, never in the store, for the
+  reader's newest 100 results. An older one, or one from before a restart,
+  says it is no longer held; the same search can be run again.
 
 ## API Reference
 
@@ -319,6 +352,9 @@ Tools:
 **`get_spatial_context_string(structure_type, cluster_id, coordinates, max_memories=3)`**
 - Human-readable spatial context for LLM prompts
 - Formatted for direct injection into AI cognition
+
+**`set_window(reader, max_chars, how=None, noun=None)`**, **`page(items, reader, max_chars=None, kind="Result", sep="\n")`**, **`page_part(result_id, n)`**
+- Reading a result in parts when it is bigger than the reader's window (see "Reading results in parts")
 
 **`get_statistics()`**
 - System performance metrics (STM, LTM, SCM)
