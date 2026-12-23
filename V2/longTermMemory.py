@@ -394,6 +394,12 @@ class longTermMemory:
             candidates = self._syn_rerank(candidates, syn_coord)
 
         direct   = [m for _, m in candidates[:k]]
+        # Place records (scm anchors) found here are reported as they were, but no longer take the slots of
+        # memories: the memories get k slots of their own (2026-11-11).
+        anchors_found = []
+        if os.environ.get("ASMC_ANCHOR_SLOTS", "0") != "1":
+            anchors_found = [m for m in direct if (m.get("metaDataTag") or {}).get("type") == "scm_anchor"]
+            direct = [m for _, m in candidates if (m.get("metaDataTag") or {}).get("type") != "scm_anchor"][:k]
         seen_ids = {int(m["metaDataTag"]["ltm_id"]) for m in direct if "ltm_id" in m.get("metaDataTag", {})}
         print(f"[LTM.queryMemory:{_tid}] faiss+decode direct: {_t.perf_counter()-_q0:.3f}s", flush=True)
 
@@ -421,13 +427,18 @@ class longTermMemory:
             for m in pair:
                 if m is not None:
                     merged.append(m)
-        direct = merged[:k]
+        # Everything both channels brought up comes back. Cutting the merged list back to k dropped whichever
+        # half came second once both were full (2026-11-13: nothing the store brings up is cut).
+        if anchors_found or os.environ.get("ASMC_ANCHOR_SLOTS", "0") != "1":
+            direct = [m for m in merged if (m.get("metaDataTag") or {}).get("type") != "scm_anchor"] + anchors_found
+        else:
+            direct = merged
         seen_ids = {int(m["metaDataTag"]["ltm_id"]) for m in direct if "ltm_id" in m.get("metaDataTag", {})}
         print(f"[LTM.queryMemory:{_tid}] entity merge: {_t.perf_counter()-_q1:.3f}s (entity_ids={len(entity_ids) if entity_ids else 0})", flush=True)
 
         # Spider: stitch links before chain traversal so traversal follows more edges
         _q2 = _t.perf_counter()
-        self._stitch(direct[:3])
+        self._stitch(direct)        # every direct result gets its links, not only the first three (2026-11-13)
         print(f"[LTM.queryMemory:{_tid}] _stitch: {_t.perf_counter()-_q2:.3f}s", flush=True)
 
         _q3 = _t.perf_counter()
@@ -445,7 +456,6 @@ class longTermMemory:
         total_links = len(all_positions)
 
         chain = []
-        seen_texts = {m.get("inputText", "") for m in direct}
         if all_positions:
             batch = np.vstack([self._encode(p) for p in all_positions])
             _, I_batch = self._index.search(batch, 1)
@@ -457,14 +467,10 @@ class longTermMemory:
                     raw = txn.get(str(linked_id).encode())
                     if not raw:
                         continue
-                    linked = json.loads(raw)
+                    # Each record once, by id. A record with the same situation text as another is its own
+                    # memory (a turn on one's own, a journal entry) and is no longer skipped (2026-11-13).
                     seen_ids.add(linked_id)
-                    # Same text stored more than once (a harness re-sending a message
-                    # across restarts) would otherwise fill consecutive chain slots.
-                    if linked.get("inputText", "") in seen_texts:
-                        continue
-                    seen_texts.add(linked.get("inputText", ""))
-                    chain.append(linked)
+                    chain.append(json.loads(raw))
         print(f"[LTM.queryMemory:{_tid}] chain traversal: {_t.perf_counter()-_q3:.3f}s (total_links={total_links}, chain={len(chain)})", flush=True)
 
         return {"direct": direct, "chain": chain}
@@ -645,7 +651,30 @@ class longTermMemory:
                 weight = math.log(1.0 + total / max(len(mem_ids), 1))
                 for mid in mem_ids:
                     mem_scores[mid] = mem_scores.get(mid, 0.0) + weight
-        sorted_results = sorted(mem_scores.items(), key=lambda x: (-x[1], x[0]))
+        # Equal scores (the same rare words). A mind that keeps every turn has dozens of memories with the same
+        # words, and oldest-first hid everything recent (2026-11-11). Now: the memory most about the words
+        # first (fewest other words), then the newest. Measured on copies of three stores: same-text recall
+        # 0.672 -> 0.790 on one, within 1 point on the others; recent memories found again.
+        # ASMC_TIES=oldest gives the old order, ASMC_TIES=newest newest-first only.
+        ties = os.environ.get("ASMC_TIES", "focus")
+        newest = ties != "oldest"
+        sorted_results = sorted(mem_scores.items(), key=lambda x: (-round(x[1], 9), -x[0] if newest else x[0]))
+        if ties == "focus" and len(sorted_results) > top_n:
+            # the block of equal scores that the cut at top_n runs through: the memory most about these words
+            # first (fewest other words), then the newest
+            cut = round(sorted_results[top_n - 1][1], 9)
+            block = [x for x in sorted_results if round(x[1], 9) == cut]
+            if len(block) > 1:
+                size = {}
+                with self._env.begin() as txn:
+                    for mid, _ in block[:400]:
+                        raw = txn.get(str(mid).encode())
+                        if raw:
+                            m = json.loads(raw)
+                            size[mid] = len(set(m.get("contentWords") or []) | set(m.get("responseWords") or []))
+                block.sort(key=lambda x: (size.get(x[0], 10 ** 6), -x[0]))
+                head = [x for x in sorted_results if round(x[1], 9) > cut]
+                sorted_results = head + block
         return dict(sorted_results[:top_n])
 
     def semanticTraverse(self, start_memories: list, query_words: list,
