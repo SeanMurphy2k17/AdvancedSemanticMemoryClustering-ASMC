@@ -12,7 +12,7 @@ from spatialValenceCompute import spatialValenceCompute
 
 FUZZINESS    = 0.4
 DIM          = 6
-LTM_MAP_SIZE = 10 * 1024 * 1024 * 1024
+LTM_MAP_SIZE = 1024 * 1024 * 1024 * 1024   # 1 TB ceiling (2026-12-04, Sean): the file grows only as memories are written
 # Entities whose reverse-index posting list exceeds this are treated as
 # stopword-like false positives (e.g. templated text repeating "Level"/"Room")
 # rather than genuine named entities, and are dropped at query time.
@@ -45,12 +45,11 @@ class longTermMemory:
         # of per-link searches a query performs wait behind whatever else loads the
         # machine (measured: 725 searches, 23 ms each, 16.7 s of an 18 s query).
         faiss.omp_set_num_threads(int(os.environ.get("ASMC_FAISS_THREADS", "1")))
-        if os.path.exists(self.faiss_path):
-            self._index = faiss.read_index(self.faiss_path)
-        else:
-            self._index = faiss.IndexIDMap(faiss.IndexFlatL2(DIM))
+        self.faiss_bak_path = self.faiss_path + ".bak"
+        self._index = self._load_index()
 
         self._next_id = self._load_counter()
+        self._reconcile_index()
         self._index_event = threading.Event()  # set when entity rebuild completes
         self._cw_index_event = threading.Event()  # set when content-word rebuild completes
         self._init_entity_index()
@@ -282,6 +281,65 @@ class longTermMemory:
         print(f"[CONTENT INDEX] built: {indexed} memories indexed, {cw_count} unique content words")
         return indexed
 
+    def _load_index(self):
+        # asmc.faiss is rewritten after every memory. Each save keeps the previous file as
+        # asmc.faiss.bak (2026-12-15, after the Orin's drive stalled mid-write), so if the main
+        # file is missing or unreadable the backup is loaded, and _reconcile_index re-adds
+        # whatever the backup lacks from the memories themselves.
+        for path in (self.faiss_path, self.faiss_bak_path):
+            if not os.path.exists(path):
+                continue
+            try:
+                idx = faiss.read_index(path)
+                if path != self.faiss_path:
+                    print(f"[LTM] ⚠ {self.faiss_path} missing or unreadable -- loaded the backup "
+                          f"{path} ({idx.ntotal} vectors)", flush=True)
+                return idx
+            except Exception as e:
+                print(f"[LTM] ⚠ could not read {path}: {e}", flush=True)
+        return faiss.IndexIDMap(faiss.IndexFlatL2(DIM))
+
+    def _reconcile_index(self):
+        # Every memory in LMDB carries its own position, so any memory the index lacks
+        # (a backup one save behind, or an index lost entirely) is added back from LMDB.
+        if self._index.ntotal >= self._next_id:
+            return
+        have = set(faiss.vector_to_array(self._index.id_map).tolist()) if self._index.ntotal else set()
+        added = 0
+        with self._env.begin() as txn:
+            for mem_id in range(self._next_id):
+                if mem_id in have:
+                    continue
+                raw = txn.get(str(mem_id).encode())
+                if not raw:
+                    continue
+                pos = json.loads(raw).get("responsePos")
+                if pos is None:
+                    continue
+                self._index.add_with_ids(self._encode(pos), np.array([mem_id], dtype=np.int64))
+                added += 1
+        if added:
+            print(f"[LTM] ⚠ index was missing {added} memories -- added back from LMDB "
+                  f"({self._index.ntotal} vectors now)", flush=True)
+            self._save_index()
+
+    def _save_index(self):
+        # Write the new index beside the old, flush it to disk, keep the old one as .bak,
+        # then move the new one into place. A crash at any point leaves a whole file.
+        tmp_path = self.faiss_path + ".tmp"
+        faiss.write_index(self._index, tmp_path)
+        with open(tmp_path, "rb") as f:
+            os.fsync(f.fileno())
+        if os.path.exists(self.faiss_path):
+            os.replace(self.faiss_path, self.faiss_bak_path)
+        os.replace(tmp_path, self.faiss_path)
+
+    def _save_cursors(self):
+        tmp_path = self.cursors_path + ".tmp"
+        with open(tmp_path, "w") as f:
+            json.dump(self._cursors, f)
+        os.replace(tmp_path, self.cursors_path)
+
     def _load_counter(self) -> int:
         if os.path.exists(self.counter_path):
             try:
@@ -334,12 +392,12 @@ class longTermMemory:
         if content_words:
             self._index_content_words(mem_id, content_words)
 
-        faiss.write_index(self._index, self.faiss_path)
+        self._save_index()
         self._save_counter()
         platform = memory.get("metaDataTag", {}).get("platform")
         if platform:
             self._cursors[platform] = mem_id
-            with open(self.cursors_path, "w") as f: json.dump(self._cursors, f)
+            self._save_cursors()
         return mem_id
 
     def fetchById(self, ltm_id: int) -> dict:
