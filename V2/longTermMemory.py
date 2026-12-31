@@ -52,7 +52,7 @@ class longTermMemory:
         os.makedirs(self.ltm_dir, exist_ok=True)
         self._cursors = json.load(open(self.cursors_path)) if os.path.exists(self.cursors_path) else {}
 
-        self._env = lmdb.open(self.ltm_dir, map_size=LTM_MAP_SIZE)
+        self._env = self._open_env()
 
         # One thread for a flat index of a few hundred 6-dim vectors: the search is
         # microseconds, and FAISS's default OpenMP fan-out made each of the hundreds
@@ -294,6 +294,26 @@ class longTermMemory:
         self._cw_index_ready = True
         print(f"[CONTENT INDEX] built: {indexed} memories indexed, {cw_count} unique content words")
         return indexed
+
+    def _open_env(self):
+        # The map is a ceiling, not a size: the file grows only as memories are written. Some kernels give
+        # a process less address space than 1 TB (the Orange Pi's opens 256 GB at most), so the ceiling is
+        # halved until the store opens, never below twice what the file already holds (2026-12-31).
+        # ASMC_MAP_SIZE (bytes) sets the first ceiling tried.
+        size = int(os.environ.get("ASMC_MAP_SIZE", LTM_MAP_SIZE))
+        data = os.path.join(self.ltm_dir, "data.mdb")
+        floor = max(2 * (os.path.getsize(data) if os.path.exists(data) else 0), 1 << 30)
+        while True:
+            try:
+                env = lmdb.open(self.ltm_dir, map_size=size)
+                if size != LTM_MAP_SIZE:
+                    print(f"[LTM] map ceiling {size >> 30} GB (the {LTM_MAP_SIZE >> 30} GB default did not fit "
+                          f"this machine's address space)", flush=True)
+                return env
+            except lmdb.MemoryError:
+                if size // 2 < floor:
+                    raise
+                size //= 2
 
     def _load_index(self):
         # asmc.faiss is rewritten after every memory. Each save keeps the previous file as
