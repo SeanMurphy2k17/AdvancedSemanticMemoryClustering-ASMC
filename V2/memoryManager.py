@@ -3,7 +3,7 @@ import os
 import threading
 from memorySpatial import memorySpatial
 from shortTermMemory import shortTermMemory
-from longTermMemory import longTermMemory
+from longTermMemory import longTermMemory, RECENT_DAYS
 from spatialCompMap import spatialCompMap
 
 # How many memories the word/entity overlap channel asks for per query (the valence channel asks for k).
@@ -52,6 +52,7 @@ class memoryManager:
                 skipped += 1
             else:
                 self._ltm.addMemory(oldest)
+                self._scm.noteDay(oldest)
                 promoted += 1
         if promoted or skipped:
             self._stm._checkpoint()
@@ -81,6 +82,7 @@ class memoryManager:
         to_promote = self._stm.addMemory(memory)
         if to_promote:
             self._ltm.addMemory(to_promote)
+            self._scm.noteDay(to_promote)
         # After the long-term write, and always on a promotion: the window file
         # then never names an entry long-term memory already holds, whatever
         # happens to the process next.
@@ -147,7 +149,7 @@ class memoryManager:
         # Content word overlap channel — match significant words from query
         _t4 = _t.perf_counter()
         content_words = self._spatial._svc.extractContentWords(text)
-        content_id_results = self._ltm.resolveContentWords(content_words)
+        content_id_results = self._ltm.resolveContentWords(content_words, day_starts=self._scm.day_starts())
         content_ids = set(content_id_results.keys())
         print(f"[MEMORY QUERY:{_tid}] content overlap: {len(content_ids)} candidate IDs from {len(content_words)} words ({_t.perf_counter()-_t4:.2f}s)", flush=True)
 
@@ -211,9 +213,12 @@ class memoryManager:
         syn_coord = self._spatial._svc.computeWorldValence(text)
         print(f"[MEMORY QUERY:{_tid}] computeWorldValence: {_t.perf_counter()-_t5:.2f}s", flush=True)
         _t6 = _t.perf_counter()
+        _days = self._scm.day_starts()
+        _recent_from = _days[max(0, len(_days) - RECENT_DAYS)][1] if _days else None
         ltm_result = self._ltm.queryMemory(coord, k=k,
                          syn_coord=syn_coord,
-                         entity_ids=ranked or None)
+                         entity_ids=ranked or None,
+                         recent_from=_recent_from)
         print(f"[MEMORY QUERY:{_tid}] ltm.queryMemory call: {_t.perf_counter()-_t6:.2f}s", flush=True)
         print(f"[MEMORY QUERY:{_tid}] done. Total query time: {_t.perf_counter()-_t0:.2f}s", flush=True)
 

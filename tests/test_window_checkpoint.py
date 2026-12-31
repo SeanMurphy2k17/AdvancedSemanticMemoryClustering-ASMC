@@ -24,8 +24,12 @@ def quiet(fn, *a, **k):
 def ltm_keys(mem):
     # Read through the library's own handle: LMDB refuses a second open of the
     # same environment inside one process.
+    # Anchors (places, and since 2026-12-31 the day chain) are records the store writes itself, not
+    # promotions from the window.
     with mem._mm._ltm._env.begin() as txn:
-        return {(json.loads(v)["inputText"], json.loads(v).get("timeDate")) for k, v in txn.cursor() if k.isdigit()}
+        recs = [json.loads(v) for k, v in txn.cursor() if k.isdigit()]
+    return {(m["inputText"], m.get("timeDate")) for m in recs
+            if (m.get("metaDataTag") or {}).get("type") != "scm_anchor"}
 
 
 def stm_file(path):

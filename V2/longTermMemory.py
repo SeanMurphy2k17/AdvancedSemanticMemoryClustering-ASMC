@@ -1,3 +1,4 @@
+import bisect
 import json
 import math
 from itertools import zip_longest
@@ -25,6 +26,19 @@ GENERIC_ENTITY_THRESHOLD = 500
 # Set ASMC_STITCH_NEIGHBOURS per store; 5 suits a tight space, 10-12 a wide one.
 STITCH_NEIGHBOURS = int(os.environ.get("ASMC_STITCH_NEIGHBOURS", "5"))
 STITCH_MAX_DIST   = float(os.environ.get("ASMC_STITCH_MAX_DIST", "0.40"))  # never link by proximity beyond this
+
+# Recall by time (2026-12-31): the day chain (spatialCompMap) turns memory ids into
+# days, since ids are given out in the order memories reach long-term memory. The
+# word channel scores a memory by how much of it matches, not only whether it holds
+# the words, and both channels keep RECENT_SLOTS places at the front for the last
+# RECENT_DAYS days. Nothing is hidden or cut: the rest of each channel is the whole
+# store's, as before. An age discount exists but is off by default: on a copy of a
+# 561K-memory store it buried older memories (self-recall 5/30 -> 0/30).
+RECENT_DAYS    = int(os.environ.get("ASMC_RECENT_DAYS", "3"))
+RECENT_SLOTS   = int(os.environ.get("ASMC_RECENT_SLOTS", "2"))
+HALF_LIFE_DAYS = float(os.environ.get("ASMC_HALF_LIFE_DAYS", "0"))  # 0 = no age discount; else weight 1/2 at this age
+NORM_WORDS     = int(os.environ.get("ASMC_NORM_WORDS", "40"))       # memories up to this many words are not discounted
+SCORE_POOL     = 200                                                 # candidates read to rescore
 
 class longTermMemory:
     def __init__(self):
@@ -430,7 +444,7 @@ class longTermMemory:
         scored.sort(key=lambda x: x[0])
         return scored
 
-    def queryMemory(self, inputCoord, k: int = 10, syn_coord=None, entity_ids=None) -> dict:
+    def queryMemory(self, inputCoord, k: int = 10, syn_coord=None, entity_ids=None, recent_from=None) -> dict:
         import time as _t
         import threading as _th
         _tid = _th.current_thread().name
@@ -458,6 +472,27 @@ class longTermMemory:
         if os.environ.get("ASMC_ANCHOR_SLOTS", "0") != "1":
             anchors_found = [m for m in direct if (m.get("metaDataTag") or {}).get("type") == "scm_anchor"]
             direct = [m for _, m in candidates if (m.get("metaDataTag") or {}).get("type") != "scm_anchor"][:k]
+        # Recent tier: the same search inside the last few days' id range keeps RECENT_SLOTS places at
+        # the front of this channel; the rest stays the whole store's (2026-12-31).
+        if recent_from is not None and recent_from < self._next_id and RECENT_SLOTS > 0:
+            params = faiss.SearchParameters(sel=faiss.IDSelectorRange(int(recent_from), int(self._next_id)))
+            n_recent = min(RECENT_SLOTS * 8, max(self._next_id - int(recent_from), 1))
+            Dr, Ir = self._index.search(q, n_recent, params=params)
+            recent = []
+            with self._env.begin() as txn:
+                for dist, mem_id in zip(Dr[0], Ir[0]):
+                    if mem_id == -1:
+                        continue
+                    raw = txn.get(str(mem_id).encode())
+                    if raw:
+                        m = json.loads(raw)
+                        if (m.get("metaDataTag") or {}).get("type") != "scm_anchor":
+                            recent.append((float(dist), m))
+            if syn_coord and recent:
+                recent = self._syn_rerank(recent, syn_coord)
+            front = [m for _, m in recent[:RECENT_SLOTS]]
+            front_ids = {(m.get("metaDataTag") or {}).get("ltm_id") for m in front}
+            direct = (front + [m for m in direct if (m.get("metaDataTag") or {}).get("ltm_id") not in front_ids])[:k]
         seen_ids = {int(m["metaDataTag"]["ltm_id"]) for m in direct if "ltm_id" in m.get("metaDataTag", {})}
         print(f"[LTM.queryMemory:{_tid}] faiss+decode direct: {_t.perf_counter()-_q0:.3f}s", flush=True)
 
@@ -467,24 +502,27 @@ class longTermMemory:
         if entity_ids:
             with self._env.begin() as txn:
                 for eid in entity_ids:
-                    eid = int(eid)
-                    if eid in seen_ids:
-                        continue
-                    raw = txn.get(str(eid).encode())
+                    raw = txn.get(str(int(eid)).encode())
                     if raw:
                         entity_direct.append(json.loads(raw))
-                        seen_ids.add(eid)
 
         # Interleave, overlap first: an exact word or entity match is stronger
         # evidence than valence proximity. Appending overlap hits only into the
         # slots FAISS left free dropped them entirely once the index held more
         # than k memories (measured: self-query recall@6 0.14 -> 0.92 on one
         # store, 0.09 -> 0.47 on another).
-        merged = []
+        # A memory both channels found keeps the better of its two places (2026-12-31: skipping it in the
+        # word channel because the valence channel had it moved a top word match down that channel's list).
+        merged, merged_ids = [], set()
         for pair in zip_longest(entity_direct, direct):
             for m in pair:
-                if m is not None:
-                    merged.append(m)
+                if m is None:
+                    continue
+                mid = (m.get("metaDataTag") or {}).get("ltm_id")
+                if mid is not None and mid in merged_ids:
+                    continue
+                merged_ids.add(mid)
+                merged.append(m)
         # Everything both channels brought up comes back. Cutting the merged list back to k dropped whichever
         # half came second once both were full (2026-11-13: nothing the store brings up is cut).
         if anchors_found or os.environ.get("ASMC_ANCHOR_SLOTS", "0") != "1":
@@ -690,7 +728,7 @@ class longTermMemory:
                     results[f"{etype}:{etext}"] = ids
         return results
 
-    def resolveContentWords(self, content_words: list, top_n: int = 20) -> dict:
+    def resolveContentWords(self, content_words: list, top_n: int = 20, day_starts=None) -> dict:
         """Look up memories by content word overlap using the inverted index.
         Returns {mem_id: overlap_count} for top_n memories ranked by overlap."""
         if not content_words:
@@ -709,6 +747,8 @@ class longTermMemory:
                 weight = math.log(1.0 + total / max(len(mem_ids), 1))
                 for mid in mem_ids:
                     mem_scores[mid] = mem_scores.get(mid, 0.0) + weight
+        if day_starts and mem_scores:
+            return self._rank_by_time(mem_scores, top_n, day_starts)
         # Equal scores (the same rare words). A mind that keeps every turn has dozens of memories with the same
         # words, and oldest-first hid everything recent (2026-11-11). Now: the memory most about the words
         # first (fewest other words), then the newest. Measured on copies of three stores: same-text recall
@@ -734,6 +774,45 @@ class longTermMemory:
                 head = [x for x in sorted_results if round(x[1], 9) > cut]
                 sorted_results = head + block
         return dict(sorted_results[:top_n])
+
+    def _rank_by_time(self, mem_scores: dict, top_n: int, day_starts: list) -> dict:
+        """The word channel with the day chain: the summed word weights divided by how big the memory is
+        past NORM_WORDS words (a long description holding every word no longer outranks a memory about the
+        question), the last RECENT_DAYS days' best RECENT_SLOTS first, then everything by score, newest
+        first on equal scores."""
+        import heapq
+        from datetime import date as _date
+        firsts = [f for _, f in day_starts]
+        days   = [_date.fromisoformat(d) for d, _ in day_starts]
+        today  = days[-1]
+        recent_cut = firsts[max(0, len(firsts) - RECENT_DAYS)]
+
+        def age(mid):
+            i = bisect.bisect_right(firsts, mid) - 1
+            return (today - days[max(i, 0)]).days + (1 if i < 0 else 0)
+
+        key = lambda kv: (kv[1], kv[0])
+        pool_all    = heapq.nlargest(SCORE_POOL, mem_scores.items(), key=key)
+        pool_recent = heapq.nlargest(SCORE_POOL, ((m, v) for m, v in mem_scores.items() if m >= recent_cut), key=key)
+        final = {}
+        with self._env.begin() as txn:
+            for mid, raw in pool_all + pool_recent:
+                if mid in final:
+                    continue
+                blob = txn.get(str(mid).encode())
+                if not blob:
+                    continue
+                m = json.loads(blob)
+                n = len(set(m.get("contentWords") or []) | set(m.get("responseWords") or []))
+                score = raw / math.sqrt(max(n, NORM_WORDS) / NORM_WORDS)
+                if HALF_LIFE_DAYS > 0:
+                    score /= 1.0 + age(mid) / HALF_LIFE_DAYS
+                final[mid] = score
+        order  = lambda mid: (-final[mid], -mid)
+        recent = sorted((m for m, _ in pool_recent if m in final), key=order)[:RECENT_SLOTS]
+        taken  = set(recent)
+        rest   = sorted((m for m in final if m not in taken), key=order)
+        return {m: final[m] for m in (recent + rest)[:top_n]}
 
     def semanticTraverse(self, start_memories: list, query_words: list,
                          extract_fn, max_results: int = 8, max_nodes: int = 20) -> list:

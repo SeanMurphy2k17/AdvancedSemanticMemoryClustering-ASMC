@@ -1,4 +1,7 @@
-from datetime import datetime, timezone
+import bisect
+import json
+import os
+from datetime import datetime, timezone, date
 from spatialValenceCompute import spatialValenceCompute
 
 
@@ -97,6 +100,111 @@ class spatialCompMap:
 
     def isAnchor(self, memory: dict) -> bool:
         return memory.get("metaDataTag", {}).get("type") == "scm_anchor"
+
+    # --- time chain (2026-12-31) ---
+    # One anchor per day the store holds memories, linked to the day before, the
+    # same way place anchors link. Memory ids are given out in the order memories
+    # reach long-term memory, so a day is the id range from its first_id to the
+    # next day's: no memory is rewritten or tagged, old or new.
+
+    DAY_CLUSTER = "day"
+
+    @staticmethod
+    def _local_day(time_date: str) -> str:
+        try:
+            return datetime.fromisoformat(time_date).astimezone().date().isoformat()
+        except (TypeError, ValueError):
+            return ""
+
+    def _chain_path(self) -> str:
+        return os.path.join(self._ltm.ltm_dir, "day_chain.json")
+
+    def _save_chain(self):
+        tmp = self._chain_path() + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self._chain, f)
+        os.replace(tmp, self._chain_path())
+
+    def day_chain(self) -> list:
+        """[[day, first_id, anchor_id], ...] oldest first. Built from the store
+        the first time it is asked for, if the store has none yet."""
+        if getattr(self, "_chain", None) is None:
+            if os.path.exists(self._chain_path()):
+                self._chain = json.load(open(self._chain_path()))
+            else:
+                self._chain = []
+                self.buildDayChain()
+        return self._chain
+
+    def _add_day(self, day: str, first_id: int):
+        prev = self._chain[-1][2] if self._chain else None
+        aid = self.createAnchor(self.DAY_CLUSTER, {"day": day, "first_id": int(first_id)},
+                                location_type=f"the day of {day}", prev_anchor_id=prev)
+        self._chain.append([day, int(first_id), aid])
+        self._save_chain()
+
+    def _day_of_id(self, mem_id: int, top: int):
+        """Day of the first real memory at or after mem_id (anchors and gaps skipped)."""
+        for i in range(mem_id, top):
+            m = self._ltm.fetchById(i)
+            if m and not self.isAnchor(m):
+                return self._local_day(m.get("timeDate", "")), i
+        return "", top
+
+    LINEAR_BACKFILL = 100_000   # stores up to this size are read once in id order
+
+    def buildDayChain(self) -> int:
+        """Backfill the chain for a store that has memories but no chain. A day is
+        the days the store received memories, so a memory imported with an old
+        date counts on the day it arrived: the chain follows the latest day seen
+        so far in id order. A store up to LINEAR_BACKFILL is read once in id order;
+        a bigger one is searched, a binary search per day boundary (a few dozen
+        reads a day), which assumes its ids already run in time order."""
+        top = self._ltm._next_id
+        if top <= self.LINEAR_BACKFILL:
+            made, latest = 0, ""
+            for i in range(top):
+                m = self._ltm.fetchById(i)
+                if not m or self.isAnchor(m):
+                    continue
+                d = self._local_day(m.get("timeDate", ""))
+                if d and d > latest:
+                    latest = d
+                    self._add_day(d, i)
+                    made += 1
+            return made
+        cur_day, cur = self._day_of_id(0, top)
+        made = 0
+        while cur < top and cur_day:
+            self._add_day(cur_day, cur)
+            made += 1
+            lo, hi = cur, top          # find the first id whose day is later than cur_day
+            while lo < hi:
+                mid = (lo + hi) // 2
+                d, at = self._day_of_id(mid, top)
+                if d and d <= cur_day:
+                    lo = at + 1
+                else:
+                    hi = mid
+            cur_day, cur = self._day_of_id(lo, top)
+        return made
+
+    def noteDay(self, memory: dict):
+        """Called after a memory reaches long-term memory: the first memory of a
+        new day starts that day's anchor."""
+        if self.isAnchor(memory):
+            return
+        mem_id = memory.get("metaDataTag", {}).get("ltm_id")
+        day = self._local_day(memory.get("timeDate", ""))
+        if mem_id is None or not day:
+            return
+        chain = self.day_chain()
+        if not chain or day > chain[-1][0]:
+            self._add_day(day, mem_id)
+
+    def day_starts(self) -> list:
+        """[(day, first_id), ...] oldest first, for recall."""
+        return [(d, f) for d, f, _ in self.day_chain()]
 
 
 if __name__ == "__main__":
